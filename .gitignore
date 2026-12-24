@@ -2,3 +2,4 @@ __pycache__/
 node_modules/
 *.vsix
 .e2e/
+.vscode-test/

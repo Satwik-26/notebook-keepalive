@@ -141,6 +141,15 @@ def test_files_next_to_the_notebook_open(server, kernel, tmp_path):
     assert run["outputs"][0].get("text") == "hello False\n", run["outputs"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_no_window_pops_up(server, kernel):
+    send(server[0], kernel["kernel"]["id"],
+         "import ctypes; window = ctypes.windll.kernel32.GetConsoleWindow()\n"
+         "print(bool(window and ctypes.windll.user32.IsWindowVisible(window)))")
+    [run] = runs(server, kernel)
+    assert run["outputs"][0].get("text") == "False\n", run["outputs"]
+
+
 def test_needs_the_token(server):
     import urllib.error
     import urllib.request

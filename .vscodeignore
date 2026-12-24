@@ -7,3 +7,4 @@ docs/**
 package-lock.json
 **/__pycache__/**
 *.vsix
+.vscode-test/**
