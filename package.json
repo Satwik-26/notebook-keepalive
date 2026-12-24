@@ -1,0 +1,43 @@
+{
+  "name": "notebook-keepalive",
+  "displayName": "Notebook Keepalive",
+  "description": "Notebooks keep running when VS Code closes, and the output you missed is there when you come back.",
+  "version": "0.2.0",
+  "publisher": "satwik-26",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Notebooks",
+    "Data Science"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onNotebook:jupyter-notebook"
+  ],
+  "extensionDependencies": [
+    "ms-toolsai.jupyter",
+    "ms-python.python"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "notebookKeepalive.stopAll",
+        "title": "Notebook Keepalive: Stop All Background Kernels"
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Satwik-26/notebook-keepalive.git"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^4.0.0",
+    "@vscode/vsce": "^3.0.0",
+    "playwright-core": "^1.60.0"
+  }
+}

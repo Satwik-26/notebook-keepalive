@@ -1,0 +1,173 @@
+"""Kills the client mid-run and checks that nothing it missed was lost.
+
+Run: pip install jupyter_server ipykernel websocket-client pytest && pytest test
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+import requests
+import websocket
+
+SERVER = Path(__file__).parent.parent / "keepalive_server.py"
+CELL = """
+import sys, time
+from IPython.display import display, clear_output, HTML
+bar = display("0%", display_id=True)
+for i in range(4):
+    print("epoch", i, flush=True)
+    sys.stderr.write(f"\\rstep {i}"); sys.stderr.flush()
+    bar.update(f"{(i + 1) * 25}%")
+    time.sleep(0.5)
+display(HTML("<b>plot</b>"))
+1 / 0
+"""
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    info = tmp_path_factory.mktemp("keepalive") / "info.json"
+    subprocess.Popen([sys.executable, SERVER, info], env={**os.environ, "KEEPALIVE_TOKEN": "tok"},
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if info.exists():
+            break
+        time.sleep(0.1)
+    url = json.loads(info.read_text())["url"]
+    http = requests.Session()
+    http.trust_env = False
+    http.headers["Authorization"] = "token tok"
+    for _ in range(50):
+        try:
+            http.get(url + "/api/status", timeout=1)
+            break
+        except requests.ConnectionError:
+            time.sleep(0.1)
+    yield url, http
+    try:
+        http.post(url + "/api/shutdown")
+    except requests.ConnectionError:
+        pass  # the last test already stopped it
+
+
+@pytest.fixture
+def kernel(server, request):
+    url, http = server
+    body = {"path": f"{uuid.uuid4()}.ipynb", "name": "nb", "type": "notebook", "kernel": {"name": "python3"}}
+    session = http.post(url + "/api/sessions", json=body).json()
+    yield session
+    if "stop" not in request.node.name:
+        http.delete(f"{url}/api/sessions/{session['id']}")
+
+
+def send(url, kernel_id, code):
+    """Run code like VS Code does, then vanish without waiting for the answer."""
+    ws = websocket.create_connection(
+        f"{url.replace('http', 'ws')}/api/kernels/{kernel_id}/channels?token=tok", http_no_proxy=["127.0.0.1"], timeout=20)
+    ws.send(json.dumps({
+        "channel": "shell", "parent_header": {}, "metadata": {},
+        "header": {"msg_id": uuid.uuid4().hex, "msg_type": "execute_request", "session": "s", "username": "", "version": "5.3"},
+        "content": {"code": code, "silent": False, "store_history": True, "allow_stdin": False},
+    }))
+    while json.loads(ws.recv())["msg_type"] != "execute_input":
+        pass
+    ws.sock.close()  # no goodbye, like a dropped wifi
+
+
+def runs(server, session, count=1):
+    url, http = server
+    for _ in range(100):
+        found = [n for n in http.get(url + "/keepalive/runs").json() if n["kernel"] == session["kernel"]["id"]]
+        if len(found[0]["runs"]) == count and all(r["done"] for r in found[0]["runs"]):
+            return found[0]["runs"]
+        time.sleep(0.1)
+    raise AssertionError(f"runs never finished: {found}")
+
+
+def test_everything_missed_is_kept(server, kernel):
+    send(server[0], kernel["kernel"]["id"], CELL)
+    [run] = runs(server, kernel)
+    outputs = run["outputs"]
+    assert outputs[0]["data"]["text/plain"] == "'100%'"
+    text = {o["name"]: "" for o in outputs if o["output_type"] == "stream"}
+    for o in outputs:
+        if o["output_type"] == "stream":
+            text[o["name"]] += o["text"]
+    assert text["stdout"] == "epoch 0\nepoch 1\nepoch 2\nepoch 3\n"
+    assert "step 3" in text["stderr"]
+    assert outputs[-2]["data"]["text/html"] == "<b>plot</b>"
+    assert outputs[-1]["ename"] == "ZeroDivisionError"
+
+
+def test_clear_output_and_progress_bar(server, kernel):
+    send(server[0], kernel["kernel"]["id"],
+         "import sys\nfrom IPython.display import clear_output\nprint('old')\nclear_output(wait=True)\n"
+         "for i in range(3):\n    sys.stdout.write(f'\\r{i}/3'); sys.stdout.flush()")
+    [run] = runs(server, kernel)
+    assert [o["text"] for o in run["outputs"]] == ["2/3"]
+
+
+def test_kernel_that_dies_is_not_left_running(server, kernel):
+    send(server[0], kernel["kernel"]["id"], "import os, time; time.sleep(0.3); os._exit(1)")
+    [run] = runs(server, kernel)
+    assert run["done"]
+
+
+def test_learns_the_notebook_path(server, kernel):
+    url, http = server
+    send(url, kernel["kernel"]["id"], '__vsc_ipynb_file__ = "C:\\\\work\\\\train.ipynb"\nx = 1')
+    for _ in range(50):
+        [found] = [n for n in http.get(url + "/keepalive/runs").json() if n["kernel"] == kernel["kernel"]["id"]]
+        if found["notebook"]:
+            break
+        time.sleep(0.1)
+    assert found["notebook"] == "C:\\work\\train.ipynb"
+    assert found["runs"] == []  # VS Code's own setup code is not a cell
+
+
+def test_files_next_to_the_notebook_open(server, kernel, tmp_path):
+    folder = tmp_path / "งาน data"
+    folder.mkdir()
+    (folder / "data.csv").write_text("hello")
+    url, kernel_id = server[0], kernel["kernel"]["id"]
+    send(url, kernel_id, "__vsc_ipynb_file__ = " + json.dumps(str(folder / "a.ipynb"), ensure_ascii=False))
+    send(url, kernel_id, "import os; print(open('data.csv').read(), 'KEEPALIVE_TOKEN' in os.environ)")
+    [run] = runs(server, kernel)
+    assert run["outputs"][0].get("text") == "hello False\n", run["outputs"]
+
+
+def test_needs_the_token(server):
+    import urllib.error
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with pytest.raises(urllib.error.HTTPError) as error:
+        opener.open(server[0] + "/keepalive/runs")
+    assert error.value.code == 403
+
+
+def test_stop_ends_the_kernels_too(server, kernel):
+    """Runs last: it stops the shared server."""
+    url, http = server
+    send(url, kernel["kernel"]["id"], "import os; print(os.getpid())")
+    [run] = runs(server, kernel)
+    http.post(url + "/api/shutdown")
+    for _ in range(100):
+        if not alive(int(run["outputs"][0]["text"])):
+            return
+        time.sleep(0.1)
+    raise AssertionError("the kernel is still running")
+
+
+def alive(pid):
+    if sys.platform == "win32":
+        return str(pid) in subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False

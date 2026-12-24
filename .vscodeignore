@@ -1,0 +1,9 @@
+.vscodeignore
+.gitignore
+.github/**
+.e2e/**
+test/**
+docs/**
+package-lock.json
+**/__pycache__/**
+*.vsix

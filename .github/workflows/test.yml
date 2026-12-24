@@ -1,0 +1,49 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  recorder:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install jupyter_server ipykernel websocket-client requests pytest
+      - run: pytest test -v
+      - run: npm test
+  vscode:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: pip install jupyter_server ipykernel
+      - run: npm ci
+      - run: npx vsce package -o keepalive.vsix
+      - run: node test/e2e.js
+        if: runner.os == 'Windows'
+      - run: xvfb-run -a node test/e2e.js
+        if: runner.os == 'Linux'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vscode-${{ matrix.os }}
+          path: |
+            .e2e/*.png
+            .e2e/data/User/globalStorage/satwik-26.notebook-keepalive/*.log
+            .e2e/data/logs/**/*Keepalive.log
+            keepalive.vsix
+          include-hidden-files: true
