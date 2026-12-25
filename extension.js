@@ -189,7 +189,7 @@ async function startServer() {
   if (alive) return alive;
 
   const env = environment(python);
-  await ensurePackages(python, env);
+  if (!(await ensurePackages(python, env))) return startServer();
   // A name of its own, so two windows starting at once cannot overwrite each other's server.
   const base = path.join(storage, prefix + crypto.randomBytes(4).toString("hex"));
   const out = fs.openSync(`${base}.log`, "w");
@@ -208,14 +208,19 @@ async function startServer() {
   throw new Error(`The background server did not start. Its log is at ${base}.log`);
 }
 
+/** False if the user would rather use another Python. */
 async function ensurePackages(python, env) {
   const packages = ["jupyter_server>=2", "ipykernel"];
   const check = () => run(python, ["-c", "import ipykernel, jupyter_server; assert jupyter_server.version_info[0] >= 2"], { env });
   try {
-    return await check();
+    await check();
   } catch {
     const choice = await vscode.window.showWarningMessage(
-      `Notebook Keepalive needs ${packages.join(" and ")} in ${python}.`, { modal: true }, "Install");
+      `Notebook Keepalive needs ${packages.join(" and ")} in ${python}.`, { modal: true }, "Install", "Use Another Python");
+    if (choice === "Use Another Python") {
+      await vscode.commands.executeCommand("python.setInterpreter");
+      return false;
+    }
     if (choice !== "Install") throw new vscode.CancellationError();
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: `Installing ${packages.join(" and ")}` },
@@ -232,6 +237,7 @@ async function ensurePackages(python, env) {
       });
     await check();
   }
+  return true;
 }
 
 async function stopNotebooks() {

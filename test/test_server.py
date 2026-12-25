@@ -75,10 +75,10 @@ def connect(url, kernel_id, session="s"):
         http_no_proxy=["127.0.0.1"], timeout=20)
 
 
-def request(ws, code):
+def request(ws, code, session="s"):
     ws.send(json.dumps({
         "channel": "shell", "parent_header": {}, "metadata": {},
-        "header": {"msg_id": uuid.uuid4().hex, "msg_type": "execute_request", "session": "s", "username": "", "version": "5.3"},
+        "header": {"msg_id": uuid.uuid4().hex, "msg_type": "execute_request", "session": session, "username": "", "version": "5.3"},
         "content": {"code": code, "silent": False, "store_history": True, "allow_stdin": False},
     }))
 
@@ -179,14 +179,14 @@ def test_a_reopened_window_is_not_sent_old_runs(server, kernel):
     url, kernel_id = server[0], kernel["kernel"]["id"]
     send(url, kernel_id, "import time\nfor i in range(10): print(i, flush=True); time.sleep(0.1)")
     ws = connect(url, kernel_id, "reopened")
+    request(ws, "print('new')", "reopened")  # waits for the old run to end
     seen = set()
     while True:
         message = json.loads(ws.recv())
-        if message["parent_header"].get("session") == "s":
-            seen.add(message["msg_type"])
-            if message["content"].get("execution_state") == "idle":
-                break
-    assert seen == {"status"}
+        seen.add(message["parent_header"].get("session"))
+        if message["content"].get("text") == "new\n":
+            break
+    assert "reopened" in seen and "s" not in seen
 
 
 def test_a_crash_is_reported_and_the_next_run_is_recorded(server, kernel):

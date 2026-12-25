@@ -185,18 +185,17 @@ class RecordingKernelManager(AsyncMappingKernelManager):
 
 
 class OwnMessagesConnection(ZMQChannelsWebsocketConnection):
-    """Shows a window the output of the runs it started itself. The recorder delivers all others.
+    """Sends a window only what it asked for itself. The recorder delivers the output of other runs.
 
-    If the Jupyter extension saw output of a run from before VS Code closed, it would take over that
+    If the Jupyter extension saw anything, even "idle", of a run from before VS Code closed, it would take over that
     cell. Filling in the missed output replaces the cell, which it then takes for a deleted cell, and
     it interrupts the kernel in the middle of the run.
     """
 
     def handle_outgoing_message(self, stream, outgoing_msg):
         _, parts = self.session.feed_identities(outgoing_msg)
-        kind = self.session.unpack(parts[1])["msg_type"]
         started_by = self.session.unpack(parts[2]).get("session")
-        if kind == "status" or not started_by or started_by == self.session.session:
+        if not started_by or started_by == self.session.session:
             super().handle_outgoing_message(stream, outgoing_msg)
 
 
