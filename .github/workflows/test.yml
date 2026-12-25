@@ -1,5 +1,8 @@
 name: Tests
 on: [push, pull_request]
+concurrency: # a newer push replaces the older run
+  group: ${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

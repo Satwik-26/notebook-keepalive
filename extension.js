@@ -187,11 +187,14 @@ const PICK_PYTHON = "pick";
  * notebook, so a run is found again even if the chosen Python changed or we were updated meanwhile.
  */
 async function listServers() {
-  const label = (python) => `Keepalive (${python})`;
+  const label = (python) => { // "my-project/.venv" for /home/me/my-project/.venv/bin/python
+    const folders = python.split(/[\\/]/).slice(0, -1).filter((name) => !/^(bin|scripts)$/i.test(name));
+    return `Keepalive (${folders.slice(-2).join("/")})`;
+  };
   const list = new Map((await runningServers()).map(({ id, python }) => [id, { id, label: label(python) }]));
   const python = await pythonPath().catch(() => undefined);
   if (python) list.set(serverId(python), { id: serverId(python), label: label(python) });
-  return list.size ? [...list.values()] : [{ id: PICK_PYTHON, label: label("no Python chosen yet") }];
+  return list.size ? [...list.values()] : [{ id: PICK_PYTHON, label: "Keepalive (no Python chosen yet)" }];
 }
 
 const starting = new Map();
