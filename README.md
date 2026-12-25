@@ -26,9 +26,9 @@ in Microsoft's Jupyter extension:
 
 - [Issue 3998](https://github.com/microsoft/vscode-jupyter/issues/3998) has been open since November 2020, with
   332 upvotes and 105 comments. The next most wanted request has 156 upvotes. (Counted on 25 December 2026.)
-- People keep asking again: [2022](https://github.com/microsoft/vscode-jupyter/issues/9949),
-  [2023](https://github.com/microsoft/vscode-jupyter/issues/13155),
-  [May 2024](https://github.com/microsoft/vscode-jupyter/issues/15707) and
+- People keep asking again: [at PyCon 2022](https://github.com/microsoft/vscode-jupyter/issues/9949),
+  [in 2023](https://github.com/microsoft/vscode-jupyter/issues/13155),
+  [in May 2024](https://github.com/microsoft/vscode-jupyter/issues/15707) and
   [once more that month](https://github.com/microsoft/vscode-jupyter/issues/15723).
 
 The usual workaround is to run a Jupyter server yourself in tmux. That keeps the run going, but the output

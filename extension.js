@@ -19,12 +19,12 @@ async function activate(context) {
 
   const jupyter = await vscode.extensions.getExtension("ms-toolsai.jupyter").activate();
   const servers = jupyter.createJupyterServerCollection("keepalive", "Keep Running When VS Code Closes", {
-    provideJupyterServers: () => [{ id: "local", label: "Keepalive (this computer)" }],
+    provideJupyterServers: listServers,
     resolveJupyterServer: async (server) => {
       if (vscode.window.activeNotebookEditor?.notebook.isUntitled) {
         vscode.window.showWarningMessage("Save this notebook before you run it. Missed output can't be restored to an unsaved notebook.");
       }
-      const { url, token } = await ensureServer();
+      const { url, token } = await ensureServer(server.id);
       return { ...server, connectionInformation: { baseUrl: vscode.Uri.parse(url), token } };
     },
   });
@@ -162,7 +162,7 @@ async function runningServers(prefix = "server-") {
     try {
       const info = JSON.parse(fs.readFileSync(file, "utf8"));
       await call(info, "/api/status");
-      return info;
+      return { ...info, id: name.split("-")[1] };
     } catch (error) {
       if (error.cause?.code !== "ECONNREFUSED" && !error.status && error.code !== "ENOENT") throw error;
       fs.rmSync(file, { force: true }); // stopped, or gone since a reboot
@@ -177,21 +177,39 @@ async function backgroundKernels() {
   return lists.flat();
 }
 
-let starting;
-const ensureServer = () => (starting ??= startServer().finally(() => (starting = undefined)));
+/** One server per Python and per version of us: an update must not reuse the old server. */
+const serverId = (python) =>
+  crypto.createHash("sha256").update(python + require("./package.json").version).digest("hex").slice(0, 12);
+const PICK_PYTHON = "pick";
 
-async function startServer() {
-  const python = await pythonPath();
-  // One server per Python and per version of us: an update must not reuse the old server.
-  const key = crypto.createHash("sha256").update(python + require("./package.json").version).digest("hex");
-  const prefix = `server-${key.slice(0, 12)}-`;
-  const [alive] = await runningServers(prefix);
+/**
+ * The server for the chosen Python, and all that are still running. VS Code remembers the id with the
+ * notebook, so a run is found again even if the chosen Python changed or we were updated meanwhile.
+ */
+async function listServers() {
+  const label = (python) => `Keepalive (${python})`;
+  const list = new Map((await runningServers()).map(({ id, python }) => [id, { id, label: label(python) }]));
+  const python = await pythonPath().catch(() => undefined);
+  if (python) list.set(serverId(python), { id: serverId(python), label: label(python) });
+  return list.size ? [...list.values()] : [{ id: PICK_PYTHON, label: label("no Python chosen yet") }];
+}
+
+const starting = new Map();
+function ensureServer(id) {
+  if (!starting.has(id)) starting.set(id, startServer(id).finally(() => starting.delete(id)));
+  return starting.get(id);
+}
+
+async function startServer(id) {
+  const [alive] = await runningServers(`server-${id}-`);
   if (alive) return alive;
 
+  const python = await pythonPath();
+  if (id !== serverId(python) && id !== PICK_PYTHON) throw new vscode.CancellationError(); // it was stopped
   const env = environment(python);
-  if (!(await ensurePackages(python, env))) return startServer();
+  await ensurePackages(python, env);
   // A name of its own, so two windows starting at once cannot overwrite each other's server.
-  const base = path.join(storage, prefix + crypto.randomBytes(4).toString("hex"));
+  const base = path.join(storage, `server-${serverId(python)}-` + crypto.randomBytes(4).toString("hex"));
   const out = fs.openSync(`${base}.log`, "w");
   spawn(python, [path.join(__dirname, "keepalive_server.py"), `${base}.json`], {
     detached: true, stdio: ["ignore", out, out], windowsHide: true,
@@ -208,7 +226,6 @@ async function startServer() {
   throw new Error(`The background server did not start. Its log is at ${base}.log`);
 }
 
-/** False if the user would rather use another Python. */
 async function ensurePackages(python, env) {
   const packages = ["jupyter_server>=2", "ipykernel"];
   const check = () => run(python, ["-c", "import ipykernel, jupyter_server; assert jupyter_server.version_info[0] >= 2"], { env });
@@ -219,7 +236,7 @@ async function ensurePackages(python, env) {
       `Notebook Keepalive needs ${packages.join(" and ")} in ${python}.`, { modal: true }, "Install", "Use Another Python");
     if (choice === "Use Another Python") {
       await vscode.commands.executeCommand("python.setInterpreter");
-      return false;
+      throw new vscode.CancellationError(); // the kernel list now offers that one
     }
     if (choice !== "Install") throw new vscode.CancellationError();
     await vscode.window.withProgress(
@@ -237,7 +254,6 @@ async function ensurePackages(python, env) {
       });
     await check();
   }
-  return true;
 }
 
 async function stopNotebooks() {

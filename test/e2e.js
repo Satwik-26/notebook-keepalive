@@ -66,10 +66,11 @@ async function main() {
     execSync(`python -m venv "${env}"`);
     python = process.platform === "win32" ? path.join(env, "Scripts", "python.exe") : path.join(env, "bin", "python");
   }
-  fs.writeFileSync(path.join(home, "data", "User", "settings.json"), JSON.stringify({
+  const settings = (python) => fs.writeFileSync(path.join(home, "data", "User", "settings.json"), JSON.stringify({
     "python.defaultInterpreterPath": python, "workbench.startupEditor": "none", "chat.disableAIFeatures": true,
     "window.dialogStyle": "custom", "window.titleBarStyle": "custom",
   }));
+  settings(python);
 
   const executable = await downloadAndUnzipVSCode("stable");
   const [cli, ...cliArgs] = resolveCliArgsFromVSCodeExecutablePath(executable, { reuseMachineInstall: true });
@@ -106,6 +107,8 @@ async function main() {
     kill(app);
   }
   console.log("VS Code killed");
+  // The run must be found again even if another Python is chosen by now.
+  settings(spawnSync("python", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim());
   await new Promise((resolve) => setTimeout(resolve, 5000));
 
   ({ app, page, shot } = await open(executable, "after"));

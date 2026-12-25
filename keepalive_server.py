@@ -279,7 +279,7 @@ def main():
         port = next(iter(app.http_server._sockets.values())).getsockname()[1]
         tmp = info_file + ".tmp"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"url": f"http://127.0.0.1:{port}", "token": token}, f)
+            json.dump({"url": f"http://127.0.0.1:{port}", "token": token, "python": sys.executable}, f)
         os.replace(tmp, info_file)
 
     app.io_loop.add_callback(say_ready)  # runs once the server is really listening
