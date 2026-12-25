@@ -39,5 +39,22 @@
     "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "^3.0.0",
     "playwright-core": "^1.60.0"
-  }
+  },
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#13233a",
+    "theme": "dark"
+  },
+  "keywords": [
+    "jupyter",
+    "notebook",
+    "ipynb",
+    "kernel",
+    "background",
+    "training",
+    "long running",
+    "reconnect",
+    "disconnect",
+    "persistent"
+  ]
 }

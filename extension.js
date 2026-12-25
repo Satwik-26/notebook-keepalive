@@ -9,6 +9,7 @@ const { matchRuns, outputItems } = require("./catchup");
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const opened = Date.now() / 1000;
+const taken = new WeakSet(); // cells the Jupyter extension ran in this window. Replacing one interrupts the kernel.
 let storage, log;
 
 async function activate(context) {
@@ -28,6 +29,9 @@ async function activate(context) {
     },
   });
   context.subscriptions.push(log, servers,
+    vscode.workspace.onDidChangeNotebookDocument((event) => {
+      for (const change of event.cellChanges) if (change.executionSummary) taken.add(change.cell);
+    }),
     vscode.commands.registerCommand("notebookKeepalive.stop", stopNotebooks));
   keepCaughtUp(context);
 }
@@ -66,7 +70,7 @@ async function restore(doc, kernel, restored) {
     if (run.saved) continue;
     const route = `/keepalive/runs/${kernel.kernel}/${run.id}`;
     // The Jupyter extension shows runs started in this window, so only older ones are ours to restore.
-    if (run.started < opened && restored.get(run.id) !== run.changes) {
+    if (run.started < opened && !taken.has(cells[index]) && restored.get(run.id) !== run.changes) {
       const { outputs } = await (await call(kernel.server, route)).json();
       await fillIn(doc, cells[index], { ...run, outputs });
       restored.set(run.id, run.changes);
@@ -79,7 +83,7 @@ async function restore(doc, kernel, restored) {
 
 async function fillIn(doc, cell, run) {
   // The user may have edited, moved or deleted the cell while we fetched its outputs.
-  if (cell.index < 0 || cell.document.getText() !== run.code) return;
+  if (cell.index < 0 || taken.has(cell) || cell.document.getText() !== run.code) return;
   const outputs = run.outputs.map(toVsCodeOutput);
   if (JSON.stringify(outputs.map(contents)) === JSON.stringify(cell.outputs.map(contents))) return;
 

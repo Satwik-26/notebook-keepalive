@@ -17,6 +17,7 @@ import zmq
 from jupyter_client.jsonutil import json_default
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.serverapp import ServerApp
+from jupyter_server.services.kernels.connection.channels import ZMQChannelsWebsocketConnection
 from jupyter_server.services.kernels.kernelmanager import AsyncMappingKernelManager
 from nbformat.v4 import output_from_msg
 from tornado import web
@@ -119,6 +120,8 @@ class RecordingKernelManager(AsyncMappingKernelManager):
         self.recorders = {}
         self.taps = {}
         # Reconnect to a restarted kernel within 10 ms, before it can run anything we would miss.
+        # shortcut: Windows itself retries only every 500 ms, so a cell run in the first second after a
+        # crash is not recorded there. Hold back new cells until we hear the kernel if that ever matters.
         self.context.setsockopt(zmq.RECONNECT_IVL, 10)
 
     async def _async_start_kernel(self, **kwargs):
@@ -179,6 +182,22 @@ class RecordingKernelManager(AsyncMappingKernelManager):
             self.recorders.pop(kernel_id)
 
     shutdown_kernel = _async_shutdown_kernel
+
+
+class OwnMessagesConnection(ZMQChannelsWebsocketConnection):
+    """Shows a window the output of the runs it started itself. The recorder delivers all others.
+
+    If the Jupyter extension saw output of a run from before VS Code closed, it would take over that
+    cell. Filling in the missed output replaces the cell, which it then takes for a deleted cell, and
+    it interrupts the kernel in the middle of the run.
+    """
+
+    def handle_outgoing_message(self, stream, outgoing_msg):
+        _, parts = self.session.feed_identities(outgoing_msg)
+        kind = self.session.unpack(parts[1])["msg_type"]
+        started_by = self.session.unpack(parts[2]).get("session")
+        if kind == "status" or not started_by or started_by == self.session.session:
+            super().handle_outgoing_message(stream, outgoing_msg)
 
 
 class RunsHandler(APIHandler):
@@ -242,6 +261,7 @@ def main():
     app = KeepaliveApp(
         ip="127.0.0.1", port=0, open_browser=False, allow_root=True,
         root_dir=os.path.expanduser("~"), kernel_manager_class=RecordingKernelManager,
+        kernel_websocket_connection_class=OwnMessagesConnection,
     )
     # A crashed kernel comes back on the same ports, so the recorder stays connected to it.
     app.config.KernelRestarter.random_ports_until_alive = False

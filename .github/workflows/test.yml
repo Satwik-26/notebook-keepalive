@@ -11,7 +11,7 @@ jobs:
         python: ["3.13"]
         jupyter: ["jupyter_server ipykernel"]
         include: # the oldest versions we accept
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             python: "3.9"
             jupyter: "jupyter_server==2.0.6 jupyter_client==7.4.9 ipykernel==6.20.2"
     runs-on: ${{ matrix.os }}
@@ -42,8 +42,8 @@ jobs:
         with: { node-version: 22 }
       - if: matrix.env == 'conda'
         run: |
-          & "$env:CONDA\Scripts\conda.exe" create -y -p "$env:RUNNER_TEMP\conda env" --override-channels -c conda-forge python=3.12 numpy pip
-          "E2E_PYTHON=$env:RUNNER_TEMP\conda env\python.exe" >> $env:GITHUB_ENV
+          & "$env:CONDA\Scripts\conda.exe" create -y -p "$env:RUNNER_TEMP\conda-env" --override-channels -c conda-forge python=3.12 numpy pip
+          "E2E_PYTHON=$env:RUNNER_TEMP\conda-env\python.exe" >> $env:GITHUB_ENV
       - run: npm ci
       - run: npx vsce package -o keepalive.vsix
       - run: node test/e2e.js

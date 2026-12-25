@@ -68,15 +68,25 @@ def kernel(server, request):
         http.delete(f"{url}/api/sessions/{session['id']}")
 
 
-def send(url, kernel_id, code):
-    """Run code like VS Code does, then vanish without waiting for the answer."""
-    ws = websocket.create_connection(
-        f"{url.replace('http', 'ws')}/api/kernels/{kernel_id}/channels?token=tok", http_no_proxy=["127.0.0.1"], timeout=20)
+def connect(url, kernel_id, session="s"):
+    """Open the connection a VS Code window would."""
+    return websocket.create_connection(
+        f"{url.replace('http', 'ws')}/api/kernels/{kernel_id}/channels?token=tok&session_id={session}",
+        http_no_proxy=["127.0.0.1"], timeout=20)
+
+
+def request(ws, code):
     ws.send(json.dumps({
         "channel": "shell", "parent_header": {}, "metadata": {},
         "header": {"msg_id": uuid.uuid4().hex, "msg_type": "execute_request", "session": "s", "username": "", "version": "5.3"},
         "content": {"code": code, "silent": False, "store_history": True, "allow_stdin": False},
     }))
+
+
+def send(url, kernel_id, code):
+    """Run code like VS Code does, then vanish without waiting for the answer."""
+    ws = connect(url, kernel_id)
+    request(ws, code)
     while json.loads(ws.recv())["msg_type"] != "execute_input":
         pass
     ws.sock.close()  # no goodbye, like a dropped wifi
@@ -152,11 +162,8 @@ def test_saved_runs_give_their_memory_back(server, kernel):
 
 def test_big_output_is_not_cut(server, kernel):
     """Jupyter drops output above 1 MB a second unless told not to."""
-    url, _ = server
-    ws = websocket.create_connection(
-        f"{url.replace('http', 'ws')}/api/kernels/{kernel['kernel']['id']}/channels?token=tok",
-        http_no_proxy=["127.0.0.1"], timeout=20)
-    send(url, kernel["kernel"]["id"],
+    ws = connect(server[0], kernel["kernel"]["id"])
+    request(ws,
          "from IPython.display import HTML, display\nfor i in range(8): display(HTML('x' * 1_000_000))\nprint('end')")
     seen = 0
     while True:
@@ -167,12 +174,29 @@ def test_big_output_is_not_cut(server, kernel):
     assert seen == 8
 
 
+def test_a_reopened_window_is_not_sent_old_runs(server, kernel):
+    """The Jupyter extension would take over the cell, and then interrupt the run by mistake."""
+    url, kernel_id = server[0], kernel["kernel"]["id"]
+    send(url, kernel_id, "import time\nfor i in range(10): print(i, flush=True); time.sleep(0.1)")
+    ws = connect(url, kernel_id, "reopened")
+    seen = set()
+    while True:
+        message = json.loads(ws.recv())
+        if message["parent_header"].get("session") == "s":
+            seen.add(message["msg_type"])
+            if message["content"].get("execution_state") == "idle":
+                break
+    assert seen == {"status"}
+
+
 def test_a_crash_is_reported_and_the_next_run_is_recorded(server, kernel):
     url, kernel_id = server[0], kernel["kernel"]["id"]
     send(url, kernel_id, "import os, time; print('before', flush=True); time.sleep(0.5); os._exit(1)")
     [run] = runs(server, kernel)
     assert run["outputs"][0]["text"] == "before\n"
     assert run["outputs"][-1]["ename"] == "KernelStopped"
+    if sys.platform == "win32":
+        time.sleep(2)  # see RECONNECT_IVL
     send(url, kernel_id, "print('back')")
     assert runs(server, kernel, count=2)[-1]["outputs"][0]["text"] == "back\n"
 
