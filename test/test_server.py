@@ -31,8 +31,11 @@ display(HTML("<b>plot</b>"))
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
-    info = tmp_path_factory.mktemp("keepalive") / "info.json"
-    subprocess.Popen([sys.executable, SERVER, info], env={**os.environ, "KEEPALIVE_TOKEN": "tok"},
+    folder = tmp_path_factory.mktemp("keepalive")
+    info = folder / "info.json"
+    # A user with their own Jupyter settings, which must not reach us.
+    (folder / "jupyter_server_config.py").write_text("c.ServerApp.base_url = '/hub/'\nc.ServerApp.port = 1\n")
+    subprocess.Popen([sys.executable, SERVER, info], env={**os.environ, "KEEPALIVE_TOKEN": "tok", "JUPYTER_CONFIG_DIR": str(folder)},
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(100):
         if info.exists():
@@ -80,11 +83,18 @@ def send(url, kernel_id, code):
 
 
 def runs(server, session, count=1):
+    """Waits for the kernel to finish, then returns its runs with their outputs."""
     url, http = server
+    kernel_id = session["kernel"]["id"]
     for _ in range(100):
-        found = [n for n in http.get(url + "/keepalive/runs").json() if n["kernel"] == session["kernel"]["id"]]
-        if len(found[0]["runs"]) == count and all(r["done"] for r in found[0]["runs"]):
-            return found[0]["runs"]
+        [found] = [n["runs"] for n in http.get(url + "/keepalive/runs").json() if n["kernel"] == kernel_id]
+        if len(found) >= count and all(run["ended"] for run in found):
+            full = [http.get(f"{url}/keepalive/runs/{kernel_id}/{run['id']}").json() for run in found]
+            for run in full:
+                for output in run["outputs"]:
+                    if output["output_type"] == "stream":
+                        output["text"] = "".join(output["text"])
+            return full
         time.sleep(0.1)
     raise AssertionError(f"runs never finished: {found}")
 
@@ -112,10 +122,70 @@ def test_clear_output_and_progress_bar(server, kernel):
     assert [o["text"] for o in run["outputs"]] == ["2/3"]
 
 
-def test_kernel_that_dies_is_not_left_running(server, kernel):
-    send(server[0], kernel["kernel"]["id"], "import os, time; time.sleep(0.3); os._exit(1)")
+def test_a_long_log_stays_fast(server, kernel):
+    send(server[0], kernel["kernel"]["id"],
+         "for i in range(20000):\n    print('x' * 100, i, flush=i % 10 == 0)")
     [run] = runs(server, kernel)
-    assert run["done"]
+    [output] = run["outputs"]
+    assert output["text"].count("\n") == 20000
+
+
+def test_only_the_latest_run_of_a_cell_is_kept(server, kernel):
+    for _ in range(2):
+        send(server[0], kernel["kernel"]["id"], "print('again')")
+    for _ in range(50):
+        [run] = runs(server, kernel)
+        if run["count"] == 2:
+            return
+        time.sleep(0.1)
+    raise AssertionError("the second run never replaced the first")
+
+
+def test_saved_runs_give_their_memory_back(server, kernel):
+    url, http = server
+    send(url, kernel["kernel"]["id"], "print('saved')")
+    [run] = runs(server, kernel)
+    assert http.delete(f"{url}/keepalive/runs/{kernel['kernel']['id']}/{run['id']}").status_code == 204
+    [run] = runs(server, kernel)
+    assert run["saved"] and run["outputs"] == []
+
+
+def test_big_output_is_not_cut(server, kernel):
+    """Jupyter drops output above 1 MB a second unless told not to."""
+    url, _ = server
+    ws = websocket.create_connection(
+        f"{url.replace('http', 'ws')}/api/kernels/{kernel['kernel']['id']}/channels?token=tok",
+        http_no_proxy=["127.0.0.1"], timeout=20)
+    send(url, kernel["kernel"]["id"],
+         "from IPython.display import HTML, display\nfor i in range(8): display(HTML('x' * 1_000_000))\nprint('end')")
+    seen = 0
+    while True:
+        content = json.loads(ws.recv())["content"]
+        seen += "data" in content and "text/html" in content["data"]
+        if content.get("text") == "end\n":
+            break
+    assert seen == 8
+
+
+def test_a_crash_is_reported_and_the_next_run_is_recorded(server, kernel):
+    url, kernel_id = server[0], kernel["kernel"]["id"]
+    send(url, kernel_id, "import os, time; print('before', flush=True); time.sleep(0.5); os._exit(1)")
+    [run] = runs(server, kernel)
+    assert run["outputs"][0]["text"] == "before\n"
+    assert run["outputs"][-1]["ename"] == "KernelStopped"
+    send(url, kernel_id, "print('back')")
+    assert runs(server, kernel, count=2)[-1]["outputs"][0]["text"] == "back\n"
+
+
+def test_a_restart_keeps_recording(server, kernel):
+    url, http = server
+    kernel_id = kernel["kernel"]["id"]
+    send(url, kernel_id, "import time; time.sleep(60)")
+    http.post(f"{url}/api/kernels/{kernel_id}/restart")
+    [run] = runs(server, kernel)
+    assert run["outputs"][-1]["ename"] in ("KernelStopped", "KeyboardInterrupt")
+    send(url, kernel_id, "print('back')")
+    assert runs(server, kernel, count=2)[-1]["outputs"][0]["text"] == "back\n"
 
 
 def test_learns_the_notebook_path(server, kernel):

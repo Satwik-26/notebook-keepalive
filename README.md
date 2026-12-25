@@ -14,8 +14,8 @@ VS Code's own notebooks stop when the window closes. People have asked for this
 2. Open a notebook and click **Select Kernel**.
 3. Pick **Keep Running When VS Code Closes**.
 
-To free the memory, run **Notebook Keepalive: Stop All Background Kernels** from the command palette.
-Kernels stay alive until you do that or restart the computer.
+The status bar shows how many notebooks are being kept alive. Click it to stop them and free their memory.
+They stay alive until you do that or restart the computer.
 
 ## How it works
 
@@ -30,6 +30,8 @@ The server only listens on your own computer and needs a random token.
 ## Limits
 
 - Every change is tested in real VS Code on Windows and Linux. macOS runs the recorder tests only.
+- Save a new notebook before you run it. If you rename one while it runs, its output is not restored.
+- Variables from a `.env` file are not loaded.
 - A reboot stops the run and loses the recording.
 - If two cells have exactly the same code, neither is filled in, because it can't tell which one ran.
 - A cell you edited while it was running is not filled in.

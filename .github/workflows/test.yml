@@ -8,13 +8,19 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.13"]
+        jupyter: ["jupyter_server ipykernel"]
+        include: # the oldest versions we accept
+          - os: ubuntu-latest
+            python: "3.9"
+            jupyter: "jupyter_server==2.0.6 jupyter_client==7.4.9 ipykernel==6.20.2"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - run: pip install jupyter_server ipykernel websocket-client requests pytest
+        with: { python-version: "${{ matrix.python }}" }
+      - run: pip install ${{ matrix.jupyter }} websocket-client requests pytest
       - run: pytest test -v
       - run: npm test
   vscode:
@@ -22,6 +28,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        env: [venv]
+        include:
+          - os: windows-latest
+            env: conda
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -30,7 +40,10 @@ jobs:
         with: { python-version: "3.12" }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: pip install jupyter_server ipykernel
+      - if: matrix.env == 'conda'
+        run: |
+          & "$env:CONDA\Scripts\conda.exe" create -y -p "$env:RUNNER_TEMP\conda env" --override-channels -c conda-forge python=3.12 numpy pip
+          "E2E_PYTHON=$env:RUNNER_TEMP\conda env\python.exe" >> $env:GITHUB_ENV
       - run: npm ci
       - run: npx vsce package -o keepalive.vsix
       - run: node test/e2e.js
@@ -40,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: vscode-${{ matrix.os }}
+          name: vscode-${{ matrix.os }}-${{ matrix.env }}
           path: |
             .e2e/*.png
             .e2e/data/User/globalStorage/satwik-26.notebook-keepalive/*.log

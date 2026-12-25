@@ -1,5 +1,6 @@
 // Runs a notebook in a real VS Code, kills it mid-run, reopens it and checks nothing was missed.
 // Run: npx @vscode/vsce package -o keepalive.vsix && node test/e2e.js
+// Uses a new, empty environment, or the one whose Python is in E2E_PYTHON.
 const assert = require("node:assert");
 const { spawnSync, execSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -17,6 +18,10 @@ const notebook = {
     cell(`import time\nprint(open("data.csv").read(), flush=True)\nfor i in range(${LINES}):\n` +
       `    print("epoch", i, flush=True)\n    time.sleep(1)\n1 / 0`),
     cell("print('i is', i)"),
+    // A real activation puts the environment's own folder first, so !pip and conda's DLLs work.
+    cell("import os, shutil, sys\nif os.path.exists(os.path.join(sys.prefix, 'conda-meta')): import numpy\n" +
+      "print(os.path.dirname(shutil.which('pip')).lower() in " +
+      "[os.path.join(sys.prefix, d).lower() for d in ('bin', 'Scripts')])"),
   ],
   metadata: { kernelspec: { name: "python3", display_name: "Python 3", language: "python" }, language_info: { name: "python" } },
   nbformat: 4, nbformat_minor: 5,
@@ -46,13 +51,21 @@ function kill(app) {
   else process.kill(pid, "SIGKILL");
 }
 
+const storage = path.join(home, "data", "User", "globalStorage", "satwik-26.notebook-keepalive");
+const servers = () => fs.readdirSync(storage).filter((name) => name.endsWith(".json"));
+
 async function main() {
   fs.rmSync(home, { recursive: true, force: true });
   fs.mkdirSync(path.join(home, "data", "User"), { recursive: true });
   fs.mkdirSync(work);
   fs.writeFileSync(file, JSON.stringify(notebook));
   fs.writeFileSync(path.join(work, "data.csv"), "found the csv");
-  const python = spawnSync("python", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+  let python = process.env.E2E_PYTHON;
+  if (!python) {
+    const env = path.join(home, "env");
+    execSync(`python -m venv "${env}"`);
+    python = process.platform === "win32" ? path.join(env, "Scripts", "python.exe") : path.join(env, "bin", "python");
+  }
   fs.writeFileSync(path.join(home, "data", "User", "settings.json"), JSON.stringify({
     "python.defaultInterpreterPath": python, "workbench.startupEditor": "none", "chat.disableAIFeatures": true,
     "window.dialogStyle": "custom", "window.titleBarStyle": "custom",
@@ -77,9 +90,10 @@ async function main() {
     const another = rows.filter({ hasText: "Select Another" }).first();
     if (await another.isVisible()) await another.click();
     await rows.filter({ hasText: "Keep Running" }).first().click();
-    await page.waitForTimeout(8000); // first server start
-    await shot("server");
+    await page.locator(".monaco-dialog-box").getByRole("button", { name: "Install" }).click();
+    await shot("installing");
     const python3 = rows.filter({ hasText: "Python 3" }).first();
+    await python3.waitFor({ timeout: 180000 }).catch(() => {}); // picked for us if it is the only one
     if (await python3.isVisible()) await python3.click();
     await page.waitForTimeout(2000);
     await page.locator(".notebookOverlay .monaco-editor").first().click();
@@ -100,23 +114,33 @@ async function main() {
     await page.waitForTimeout(LINES * 1000);
     await page.locator(".notebookOverlay .monaco-editor").first().click();
     await page.keyboard.press("Escape");
-    await page.keyboard.press("ArrowDown");
-    await page.waitForTimeout(500);
-    await page.keyboard.press("Control+Enter");
-    await page.waitForTimeout(5000);
+    for (let i = 0; i < 2; i++) {
+      await page.keyboard.press("ArrowDown");
+      await page.waitForTimeout(500);
+      await page.keyboard.press("Control+Enter");
+      await page.waitForTimeout(5000);
+    }
     await page.keyboard.press("Control+S");
     await page.waitForTimeout(3000);
+
+    assert.equal(servers().length, 1);
+    await page.locator(".statusbar-item").getByText("1 kept alive").click();
+    await page.locator(".quick-input-list .monaco-list-row").filter({ hasText: "demo.ipynb" }).click();
+    await page.keyboard.press("Enter");
+    for (let i = 0; i < 20 && servers().length; i++) await page.waitForTimeout(1000);
+    assert.equal(servers().length, 0, "the server is still there after stopping its only notebook");
   } finally {
     await shot("last").catch(() => {});
     kill(app);
   }
 
-  const [first, second] = JSON.parse(fs.readFileSync(file, "utf8")).cells;
+  const [first, second, third] = JSON.parse(fs.readFileSync(file, "utf8")).cells;
   const text = (outputs) => outputs.flatMap((output) => output.text ?? []).join("");
   const epochs = Array.from({ length: LINES }, (_, i) => `epoch ${i}\n`).join("");
   assert.equal(text(first.outputs), "found the csv\n" + epochs);
   assert.equal(first.outputs.at(-1).ename, "ZeroDivisionError");
   assert.equal(text(second.outputs), `i is ${LINES - 1}\n`);
+  assert.equal(text(third.outputs), "True\n", JSON.stringify(third.outputs));
   console.log("Nothing was missed.");
 }
 

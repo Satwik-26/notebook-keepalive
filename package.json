@@ -2,7 +2,7 @@
   "name": "notebook-keepalive",
   "displayName": "Notebook Keepalive",
   "description": "Notebooks keep running when VS Code closes, and the output you missed is there when you come back.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "satwik-26",
   "license": "MIT",
   "engines": {
@@ -23,8 +23,8 @@
   "contributes": {
     "commands": [
       {
-        "command": "notebookKeepalive.stopAll",
-        "title": "Notebook Keepalive: Stop All Background Kernels"
+        "command": "notebookKeepalive.stop",
+        "title": "Notebook Keepalive: Stop Background Notebooks"
       }
     ]
   },

@@ -20,39 +20,36 @@ async function activate(context) {
   const servers = jupyter.createJupyterServerCollection("keepalive", "Keep Running When VS Code Closes", {
     provideJupyterServers: () => [{ id: "local", label: "Keepalive (this computer)" }],
     resolveJupyterServer: async (server) => {
+      if (vscode.window.activeNotebookEditor?.notebook.isUntitled) {
+        vscode.window.showWarningMessage("Save this notebook before you run it. Missed output can't be restored to an unsaved notebook.");
+      }
       const { url, token } = await ensureServer();
       return { ...server, connectionInformation: { baseUrl: vscode.Uri.parse(url), token } };
     },
   });
   context.subscriptions.push(log, servers,
-    vscode.commands.registerCommand("notebookKeepalive.stopAll", stopAll));
+    vscode.commands.registerCommand("notebookKeepalive.stop", stopNotebooks));
   keepCaughtUp(context);
 }
 
-/**
- * Fills in output that arrived while VS Code was closed.
- * The Jupyter extension shows runs started in this window, so only older runs are ours to restore.
- */
+/** Fills in output that arrived while VS Code was closed, and shows what is still running. */
 async function keepCaughtUp(context) {
   let closed = false;
-  context.subscriptions.push({ dispose: () => (closed = true) });
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
-  context.subscriptions.push(status);
-  const shown = new Set(context.workspaceState.get("shownRuns", []));
+  status.command = "notebookKeepalive.stop";
+  status.tooltip = "Notebooks kept running by Notebook Keepalive. Click to stop them.";
+  context.subscriptions.push(status, { dispose: () => (closed = true) });
+  const restored = new Map(); // run id -> how many changes of it the notebook already shows
   while (!closed) {
     try {
-      const notebooks = (await Promise.all((await runningServers()).map(
-        async (info) => (await call(info, "/keepalive/runs")).json()))).flat();
-      const running = notebooks.filter(({ runs }) => runs.some((run) => !run.done)).length;
-      status.text = `$(sync~spin) ${running} notebook${running === 1 ? "" : "s"} running in the background`;
-      running ? status.show() : status.hide();
-      for (const { notebook, runs } of notebooks) {
-        const doc = vscode.workspace.notebookDocuments.find(
-          (d) => notebook && d.uri.fsPath === vscode.Uri.file(notebook).fsPath);
-        if (doc) await restore(doc, runs, shown);
+      const kernels = await backgroundKernels();
+      const busy = kernels.filter(isBusy).length;
+      status.text = busy ? `$(sync~spin) ${busy} running in background` : `$(circle-outline) ${kernels.length} kept alive`;
+      kernels.length ? status.show() : status.hide();
+      for (const kernel of kernels) {
+        const doc = vscode.workspace.notebookDocuments.find((d) => !d.isUntitled && isSameFile(d, kernel.notebook));
+        if (doc) await restore(doc, kernel, restored);
       }
-      // Remember finished runs, so output the user clears later stays cleared.
-      await context.workspaceState.update("shownRuns", [...shown].slice(-1000));
     } catch (error) {
       log.appendLine(String(error.stack ?? error));
     }
@@ -60,32 +57,45 @@ async function keepCaughtUp(context) {
   }
 }
 
-async function restore(doc, runs, shown) {
+const isBusy = (kernel) => kernel.runs.some((run) => !run.ended);
+const isSameFile = (doc, file) => file && doc.uri.fsPath === vscode.Uri.file(file).fsPath;
+
+async function restore(doc, kernel, restored) {
   const cells = doc.getCells();
-  const matches = matchRuns(cells.map((cell) => cell.document.getText()), runs);
-  for (const { index, run } of matches) {
-    if (shown.has(run.id)) continue;
-    if (run.done) shown.add(run.id);
-    if (run.started > opened) continue;
-
-    const cell = cells[index];
-    const outputs = run.outputs.map(toVsCodeOutput);
-    if (JSON.stringify(outputs.map(contents)) === JSON.stringify(cell.outputs.map(contents))) continue;
-
-    const data = new vscode.NotebookCellData(cell.kind, cell.document.getText(), cell.document.languageId);
-    data.metadata = { ...cell.metadata, execution_count: run.count };
-    data.outputs = outputs;
-    data.executionSummary = {
-      executionOrder: run.count,
-      ...(run.done && {
-        success: !run.outputs.some((output) => output.output_type === "error"),
-        timing: { startTime: run.started * 1000, endTime: run.ended * 1000 },
-      }),
-    };
-    const edit = new vscode.WorkspaceEdit();
-    edit.set(doc.uri, [vscode.NotebookEdit.replaceCells(new vscode.NotebookRange(index, index + 1), [data])]);
-    await vscode.workspace.applyEdit(edit);
+  for (const { index, run } of matchRuns(cells.map((cell) => cell.document.getText()), kernel.runs)) {
+    if (run.saved) continue;
+    const route = `/keepalive/runs/${kernel.kernel}/${run.id}`;
+    // The Jupyter extension shows runs started in this window, so only older ones are ours to restore.
+    if (run.started < opened && restored.get(run.id) !== run.changes) {
+      const { outputs } = await (await call(kernel.server, route)).json();
+      await fillIn(doc, cells[index], { ...run, outputs });
+      restored.set(run.id, run.changes);
+    } else if (run.ended && !doc.isDirty && Date.now() / 1000 - run.ended > 5) {
+      // It is in the file now. Until then we keep it, in case VS Code dies before saving.
+      await call(kernel.server, route, { method: "DELETE" });
+    }
   }
+}
+
+async function fillIn(doc, cell, run) {
+  // The user may have edited, moved or deleted the cell while we fetched its outputs.
+  if (cell.index < 0 || cell.document.getText() !== run.code) return;
+  const outputs = run.outputs.map(toVsCodeOutput);
+  if (JSON.stringify(outputs.map(contents)) === JSON.stringify(cell.outputs.map(contents))) return;
+
+  const data = new vscode.NotebookCellData(cell.kind, run.code, cell.document.languageId);
+  data.metadata = { ...cell.metadata, execution_count: run.count };
+  data.outputs = outputs;
+  data.executionSummary = {
+    executionOrder: run.count,
+    ...(run.ended && {
+      success: !run.outputs.some((output) => output.output_type === "error"),
+      timing: { startTime: run.started * 1000, endTime: run.ended * 1000 },
+    }),
+  };
+  const edit = new vscode.WorkspaceEdit();
+  edit.set(doc.uri, [vscode.NotebookEdit.replaceCells(new vscode.NotebookRange(cell.index, cell.index + 1), [data])]);
+  await vscode.workspace.applyEdit(edit);
 }
 
 const contents = (output) => output.items.map((item) => [item.mime, Buffer.from(item.data).toString("base64")]);
@@ -93,7 +103,7 @@ const contents = (output) => output.items.map((item) => [item.mime, Buffer.from(
 function toVsCodeOutput(output) {
   const { NotebookCellOutput: Output, NotebookCellOutputItem: Item } = vscode;
   const metadata = { outputType: output.output_type, metadata: output.metadata };
-  if (output.output_type === "stream") return new Output([Item[output.name](output.text)], metadata);
+  if (output.output_type === "stream") return new Output([Item[output.name](output.text.join(""))], metadata);
   if (output.output_type === "error") {
     const error = { name: output.ename, message: output.evalue, stack: output.traceback.join("\n") };
     return new Output([Item.error(error)], { ...metadata, originalError: output });
@@ -112,28 +122,55 @@ async function pythonPath() {
   return file;
 }
 
-/** One background server per Python and per version of us: an update must not reuse the old server. */
-function infoFile(python) {
-  const key = crypto.createHash("sha256").update(python + require("./package.json").version).digest("hex");
-  return path.join(storage, `server-${key.slice(0, 12)}.json`);
+/**
+ * What activating the environment would set. Without it, conda packages on Windows cannot find
+ * their DLLs, and !pip in a notebook installs into some other Python.
+ */
+function environment(python) {
+  const windows = process.platform === "win32";
+  const folder = path.dirname(python);
+  const prefix = windows && path.basename(folder).toLowerCase() !== "scripts" ? folder : path.dirname(folder);
+  const conda = fs.existsSync(path.join(prefix, "conda-meta"));
+  if (!conda && !fs.existsSync(path.join(prefix, "pyvenv.cfg"))) return process.env;
+
+  const folders = conda && windows
+    ? [prefix, ...["Library/mingw-w64/bin", "Library/usr/bin", "Library/bin", "Scripts"].map((f) => path.join(prefix, f))]
+    : [folder];
+  const env = { ...process.env, [conda ? "CONDA_PREFIX" : "VIRTUAL_ENV"]: prefix };
+  const name = Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"; // "Path" on Windows
+  env[name] = [...folders, env[name]].join(path.delimiter);
+  return env;
 }
 
 async function call(info, route, options = {}) {
   const response = await fetch(info.url + route, {
-    ...options, headers: { Authorization: `token ${info.token}` }, signal: AbortSignal.timeout(5000),
+    ...options, headers: { Authorization: `token ${info.token}` }, signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new Error(`${route}: ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(`${route}: ${response.status}`), { status: response.status });
   return response;
 }
 
-async function readServer(file) {
-  try {
-    const info = JSON.parse(fs.readFileSync(file, "utf8"));
-    await call(info, "/api/status");
-    return info;
-  } catch {
-    return undefined; // never started, or gone since a reboot
-  }
+/** The background servers that are alive. Throws if one is only slow, so nobody starts a second one. */
+async function runningServers(prefix = "server-") {
+  const names = fs.readdirSync(storage).filter((name) => name.startsWith(prefix) && name.endsWith(".json"));
+  const servers = await Promise.all(names.map(async (name) => {
+    const file = path.join(storage, name);
+    try {
+      const info = JSON.parse(fs.readFileSync(file, "utf8"));
+      await call(info, "/api/status");
+      return info;
+    } catch (error) {
+      if (error.cause?.code !== "ECONNREFUSED" && !error.status && error.code !== "ENOENT") throw error;
+      fs.rmSync(file, { force: true }); // stopped, or gone since a reboot
+    }
+  }));
+  return servers.filter(Boolean);
+}
+
+async function backgroundKernels() {
+  const lists = await Promise.all((await runningServers()).map(async (server) =>
+    (await (await call(server, "/keepalive/runs")).json()).map((kernel) => ({ ...kernel, server }))));
+  return lists.flat();
 }
 
 let starting;
@@ -141,54 +178,73 @@ const ensureServer = () => (starting ??= startServer().finally(() => (starting =
 
 async function startServer() {
   const python = await pythonPath();
-  const file = infoFile(python);
-  const alive = await readServer(file);
+  // One server per Python and per version of us: an update must not reuse the old server.
+  const key = crypto.createHash("sha256").update(python + require("./package.json").version).digest("hex");
+  const prefix = `server-${key.slice(0, 12)}-`;
+  const [alive] = await runningServers(prefix);
   if (alive) return alive;
 
-  await ensurePackages(python);
-  fs.rmSync(file, { force: true });
-  const logPath = file.replace(/json$/, "log");
-  const out = fs.openSync(logPath, "w");
-  spawn(python, [path.join(__dirname, "keepalive_server.py"), file], {
+  const env = environment(python);
+  await ensurePackages(python, env);
+  // A name of its own, so two windows starting at once cannot overwrite each other's server.
+  const base = path.join(storage, prefix + crypto.randomBytes(4).toString("hex"));
+  const out = fs.openSync(`${base}.log`, "w");
+  spawn(python, [path.join(__dirname, "keepalive_server.py"), `${base}.json`], {
     detached: true, stdio: ["ignore", out, out], windowsHide: true,
-    env: { ...process.env, KEEPALIVE_TOKEN: crypto.randomBytes(24).toString("hex") },
+    env: { ...env, KEEPALIVE_TOKEN: crypto.randomBytes(24).toString("hex") },
   }).on("error", (error) => log.appendLine(String(error))).unref();
   fs.closeSync(out);
 
   for (let i = 0; i < 240; i++) {
     await sleep(250);
-    const info = await readServer(file);
-    if (info) return info;
+    if (!fs.existsSync(`${base}.json`)) continue;
+    const info = JSON.parse(fs.readFileSync(`${base}.json`, "utf8"));
+    if (await call(info, "/api/status").catch(() => false)) return info;
   }
-  throw new Error(`The background server did not start. Its log is at ${logPath}`);
+  throw new Error(`The background server did not start. Its log is at ${base}.log`);
 }
 
-async function ensurePackages(python) {
-  const check = () => run(python, ["-c", "import jupyter_server, ipykernel"]);
+async function ensurePackages(python, env) {
+  const packages = ["jupyter_server>=2", "ipykernel"];
+  const check = () => run(python, ["-c", "import ipykernel, jupyter_server; assert jupyter_server.version_info[0] >= 2"], { env });
   try {
     return await check();
   } catch {
     const choice = await vscode.window.showWarningMessage(
-      `Notebook Keepalive needs jupyter_server and ipykernel in ${python}.`, { modal: true }, "Install");
+      `Notebook Keepalive needs ${packages.join(" and ")} in ${python}.`, { modal: true }, "Install");
     if (choice !== "Install") throw new vscode.CancellationError();
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: "Installing jupyter_server and ipykernel" },
-      () => run(python, ["-m", "pip", "install", "jupyter_server", "ipykernel"]));
+      { location: vscode.ProgressLocation.Notification, title: `Installing ${packages.join(" and ")}` },
+      async () => {
+        try {
+          await run(python, ["-m", "pip", "install", ...packages], { env });
+        } catch (error) {
+          log.appendLine(String(error));
+          // Environments made by uv have no pip.
+          await run("uv", ["pip", "install", "--python", python, ...packages], { env }).catch(() => {
+            throw new Error(`Could not install them. Install ${packages.join(" and ")} into ${python} yourself, then try again. ${error.stderr ?? ""}`);
+          });
+        }
+      });
     await check();
   }
 }
 
-async function runningServers() {
-  const files = fs.readdirSync(storage).filter((name) => /^server-\w+\.json$/.test(name));
-  return (await Promise.all(files.map((name) => readServer(path.join(storage, name))))).filter(Boolean);
-}
-
-async function stopAll() {
-  const servers = await runningServers();
-  const choice = servers.length && await vscode.window.showWarningMessage(
-    "Stop every background kernel? Anything still running is lost.", { modal: true }, "Stop");
-  if (choice === "Stop") await Promise.all(servers.map((info) => call(info, "/api/shutdown", { method: "POST" })));
-  if (!servers.length) vscode.window.showInformationMessage("No background kernels are running.");
+async function stopNotebooks() {
+  const kernels = await backgroundKernels();
+  if (!kernels.length) return vscode.window.showInformationMessage("No notebooks are running in the background.");
+  const picked = await vscode.window.showQuickPick(kernels.map((kernel) => ({
+    label: kernel.notebook ? path.basename(kernel.notebook) : "Unknown notebook",
+    description: isBusy(kernel) ? "still running" : "idle",
+    detail: kernel.notebook, kernel,
+  })), { canPickMany: true, title: "Stop which notebooks? Their variables and anything still running are lost." });
+  if (!picked) return;
+  await Promise.all(picked.map(({ kernel }) => call(kernel.server, `/api/kernels/${kernel.kernel}`, { method: "DELETE" })));
+  // A server without kernels only wastes memory.
+  for (const server of await runningServers()) {
+    const left = await (await call(server, "/api/kernels")).json();
+    if (!left.length) await call(server, "/api/shutdown", { method: "POST" });
+  }
 }
 
 module.exports = { activate };
